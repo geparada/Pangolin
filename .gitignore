@@ -1,2 +1,10 @@
 GRCh37.primary_assembly.genome.fa.gz
 GRCh37.primary_assembly.genome.fa.gz.fxi
+
+# Local build artifacts and editor cruft (not part of the source)
+.DS_Store
+build/
+*.egg-info/
+__pycache__/
+*.pyc
+*.backup.py

@@ -220,7 +220,9 @@ def main():
         print("Using CPU")
 
     models = []
-    for i in [0,2,4,6]:
+    #for i in [0,2,4,6]:
+    #for i in [4, 4, 4, 4]: #Neuronal
+    for i in [2, 2, 2, 2]: #Liver
         for j in range(1,4):
             model = Pangolin(L, W, AR)
             if torch.cuda.is_available():

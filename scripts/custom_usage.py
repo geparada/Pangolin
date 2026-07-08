@@ -1,8 +1,18 @@
 from pkg_resources import resource_filename
 from pangolin.model import *
 
+import random
+
+def generate_random_dna_sequence(N, seed=None):
+    nucleotides = ['A', 'T', 'C', 'G']
+    if seed is not None:
+        random.seed(seed)
+    return ''.join(random.choice(nucleotides) for _ in range(N))
+
+
+
 # Change this to the desired models. The model that each number corresponds to is listed below.
-model_nums = [0]
+model_nums = [4]
 # 0 = Heart, P(splice)
 # 1 = Heart, usage
 # 2 = Liver, P(splice)
@@ -15,7 +25,9 @@ model_nums = [0]
 # Change this to the desired sequences and strand for each sequence. If the sequence is N bases long, Pangolin will
 # return scores for the middle N-10000 bases (so if you are interested in the score for a single site, the input should
 # be: 5000 bases before the site, base at the site, 5000 bases after the site). Sequences < 10001 bases can be padded with 'N'.
-seqs = [10001*'A']
+seqs = [generate_random_dna_sequence(10002, 123)]
+print(seqs)
+#seqs = [10001*'A']
 strands = ['-']
 
 # Load models
