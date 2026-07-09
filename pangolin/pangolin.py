@@ -14,6 +14,10 @@ IN_MAP = np.asarray([[0, 0, 0, 0],
                      [0, 0, 1, 0],
                      [0, 0, 0, 1]])
 
+# The four tissues Pangolin predicts, in the row order returned by compute_score.
+# Row j corresponds to model group j and output channel [1,4,7,10][j].
+TISSUES = ["Heart", "Liver", "Brain", "Testis"]
+
 
 def one_hot_encode(seq, strand):
     seq = seq.upper().replace('A', '1').replace('C', '2')
@@ -54,8 +58,17 @@ def compute_score(ref_seq, alt_seq, strand, d, models):
                     alt = np.concatenate([alt[0:l//2],np.max(alt[l//2:l//2+ndiff+1], keepdims=True),alt[l//2+ndiff+1:]])
                 score.append(alt-ref)
         pangolin.append(np.mean(score, axis=0))
-    
-    pangolin = np.array(pangolin)
+
+    # Return the per-tissue score changes as an array of shape (4, L). Each row is
+    # one tissue (see TISSUES). Callers decide whether to report tissues separately
+    # or collapse them (see collapse_across_tissues). Previously this function
+    # collapsed the rows here, discarding the per-tissue information.
+    return np.array(pangolin)
+
+
+def collapse_across_tissues(pangolin):
+    """Reproduce Pangolin's original behaviour: at each position take the largest
+    decrease across tissues as the loss and the largest increase as the gain."""
     loss = pangolin[np.argmin(pangolin, axis=0), np.arange(pangolin.shape[1])]
     gain = pangolin[np.argmax(pangolin, axis=0), np.arange(pangolin.shape[1])]
     return loss, gain
@@ -105,7 +118,7 @@ def process_variant(lnum, chr, pos, ref, alt, gtf, models, args):
         print(e)
         print("[Line %s]" % lnum, "WARNING, skipping variant: Could not get sequence, possibly because the variant is too close to chromosome ends. "
                                   "See error message above.")
-        return -1    
+        return -1
 
     if seq[5000+d:5000+d+len(ref)] != ref:
         print("[Line %s]" % lnum, "WARNING, skipping variant: Mismatch between FASTA (ref base: %s) and variant file (ref base: %s)."
@@ -121,74 +134,85 @@ def process_variant(lnum, chr, pos, ref, alt, gtf, models, args):
         print("[Line %s]" % lnum, "WARNING, skipping variant: Variant not contained in a gene body. Do GTF/FASTA chromosome names match?")
         return -1
 
-    # get splice scores
-    loss_pos, gain_pos = None, None
-    if len(genes_pos) > 0:
-        loss_pos, gain_pos = compute_score(ref_seq, alt_seq, '+', d, models)
-    loss_neg, gain_neg = None, None
-    if len(genes_neg) > 0:
-        loss_neg, gain_neg = compute_score(ref_seq, alt_seq, '-', d, models)
+    # get per-tissue splice scores (each is an array of shape (4, L): Heart, Liver, Brain, Testis)
+    pangolin_pos = compute_score(ref_seq, alt_seq, '+', d, models) if len(genes_pos) > 0 else None
+    pangolin_neg = compute_score(ref_seq, alt_seq, '-', d, models) if len(genes_neg) > 0 else None
 
     scores_list = []
-    for (genes, loss, gain) in (
-        (genes_pos,loss_pos,gain_pos),(genes_neg,loss_neg,gain_neg)
-    ):
-        # Emit a bundle of scores/warnings per gene; join them all later
-        for gene, positions in genes.items():
-            per_gene_scores = []
-            warnings = "Warnings:"
-            positions = np.array(positions)
-            positions = positions - (pos - d)
+    for (genes, pangolin) in ((genes_pos, pangolin_pos), (genes_neg, pangolin_neg)):
+        if pangolin is None:
+            continue
 
-            if args.mask == "True" and len(positions) != 0:
-                positions_filt = positions[(positions>=0) & (positions<len(loss))]
-                # set splice gain at annotated sites to 0
-                gain[positions_filt] = np.minimum(gain[positions_filt], 0)
-                # set splice loss at unannotated sites to 0
-                not_positions = ~np.isin(np.arange(len(loss)), positions_filt)
-                loss[not_positions] = np.maximum(loss[not_positions], 0)
+        # Build the output tracks. Each requested tissue is reported separately;
+        # "max" (if requested) reproduces the original collapsed-across-tissues score.
+        tracks = []  # (label, loss_base, gain_base)
+        for ti in args.tissue_indices:
+            tracks.append((TISSUES[ti], pangolin[ti], pangolin[ti]))
+        if args.want_max:
+            loss_all, gain_all = collapse_across_tissues(pangolin)
+            tracks.append(("Max", loss_all, gain_all))
 
-            elif args.mask == "True":
-                warnings += "NoAnnotatedSitesToMaskForThisGene"
-                loss[:] = np.maximum(loss[:], 0)
+        # Emit a bundle of scores/warnings per gene and per tissue; join them all later.
+        for gene, gene_positions in genes.items():
+            for label, loss_base, gain_base in tracks:
+                # Copy per (gene, tissue) so masking one gene/tissue never leaks into another.
+                loss = loss_base.copy()
+                gain = gain_base.copy()
+                per_gene_scores = []
+                warnings = "Warnings:"
+                positions = np.array(gene_positions)
+                positions = positions - (pos - d)
 
-            if args.score_exons == "True":
-                scores1 = [gene + '_sites1']
-                scores2 = [gene + '_sites2']
-            
-                for i in range(len(positions)//2):
-                    p1, p2 = positions[2*i], positions[2*i+1]
-                    if p1<0 or p1>=len(loss):
-                        s1 = "NA"
-                    else:
-                        s1 = [loss[p1],gain[p1]]
-                        s1 = round(s1[np.argmax(np.abs(s1))],2)
-                    if p2<0 or p2>=len(loss):
-                        s2 = "NA"
-                    else:
-                        s2 = [loss[p2],gain[p2]]
-                        s2 = round(s2[np.argmax(np.abs(s2))],2)
-                    if s1 == "NA" and s2 == "NA":
-                        continue
-                    scores1.append(f"{p1-d}:{s1}")
-                    scores2.append(f"{p2-d}:{s2}")
-                per_gene_scores += scores1 + scores2
+                if args.mask == "True" and len(positions) != 0:
+                    positions_filt = positions[(positions>=0) & (positions<len(loss))]
+                    # set splice gain at annotated sites to 0
+                    gain[positions_filt] = np.minimum(gain[positions_filt], 0)
+                    # set splice loss at unannotated sites to 0
+                    not_positions = ~np.isin(np.arange(len(loss)), positions_filt)
+                    loss[not_positions] = np.maximum(loss[not_positions], 0)
 
-            elif cutoff != None:
-                per_gene_scores.append(gene)
-                l, g = np.where(loss<=-cutoff)[0], np.where(gain>=cutoff)[0]
-                for p, s in zip(np.concatenate([g-d,l-d]), np.concatenate([gain[g],loss[l]])):
-                    per_gene_scores.append(f"{p}:{round(s,2)}")
+                elif args.mask == "True":
+                    warnings += "NoAnnotatedSitesToMaskForThisGene"
+                    loss[:] = np.maximum(loss[:], 0)
 
-            else:
-                per_gene_scores.append(gene)
-                l, g = np.argmin(loss), np.argmax(gain),
-                gain_str = f"{g-d}:{round(gain[g],2)}"
-                loss_str = f"{l-d}:{round(loss[l],2)}"
-                per_gene_scores += [gain_str, loss_str]
+                if args.score_exons == "True":
+                    scores1 = [gene + '_sites1']
+                    scores2 = [gene + '_sites2']
 
-            per_gene_scores.append(warnings)
-            scores_list.append('|'.join(per_gene_scores))
+                    for i in range(len(positions)//2):
+                        p1, p2 = positions[2*i], positions[2*i+1]
+                        if p1<0 or p1>=len(loss):
+                            s1 = "NA"
+                        else:
+                            s1 = [loss[p1],gain[p1]]
+                            s1 = round(s1[np.argmax(np.abs(s1))],2)
+                        if p2<0 or p2>=len(loss):
+                            s2 = "NA"
+                        else:
+                            s2 = [loss[p2],gain[p2]]
+                            s2 = round(s2[np.argmax(np.abs(s2))],2)
+                        if s1 == "NA" and s2 == "NA":
+                            continue
+                        scores1.append(f"{p1-d}:{s1}")
+                        scores2.append(f"{p2-d}:{s2}")
+                    per_gene_scores += scores1 + scores2
+
+                elif cutoff != None:
+                    per_gene_scores.append(gene)
+                    l, g = np.where(loss<=-cutoff)[0], np.where(gain>=cutoff)[0]
+                    for p, s in zip(np.concatenate([g-d,l-d]), np.concatenate([gain[g],loss[l]])):
+                        per_gene_scores.append(f"{p}:{round(s,2)}")
+
+                else:
+                    per_gene_scores.append(gene)
+                    l, g = np.argmin(loss), np.argmax(gain),
+                    gain_str = f"{g-d}:{round(gain[g],2)}"
+                    loss_str = f"{l-d}:{round(loss[l],2)}"
+                    per_gene_scores += [gain_str, loss_str]
+
+                per_gene_scores.append(warnings)
+                # Prefix each entry with the tissue (or "Max") it was computed for.
+                scores_list.append(label + '|' + '|'.join(per_gene_scores))
 
     return ','.join(scores_list)
 
@@ -204,7 +228,36 @@ def main():
     parser.add_argument("-s", "--score_cutoff", type=float, help="Output all sites with absolute predicted change in score >= cutoff, instead of only the maximum loss/gain sites.")
     parser.add_argument("-d", "--distance", type=int, default=50, help="Number of bases on either side of the variant for which splice scores should be calculated. (Default: 50)")
     parser.add_argument("--score_exons", default="False", choices=["False","True"], help="Output changes in score for both splice sites of annotated exons, as long as one splice site is within the considered range (specified by -d). Output will be: gene|site1_pos:score|site2_pos:score|...")
+    parser.add_argument("-t", "--tissues", default="all",
+                        help="Comma-separated tissues to report, from: Heart, Liver, Brain, Testis. "
+                             "Each selected tissue is reported separately and prefixed by its name in the output. "
+                             "Use 'all' (default) for all four tissues in a single run, or 'max' to reproduce "
+                             "Pangolin's original behaviour of reporting the largest change across tissues. "
+                             "Values can be combined, e.g. 'Liver,Brain' or 'all,max'.")
     args = parser.parse_args()
+
+    # Parse the requested tissues into row indices into the (4, L) score array,
+    # plus a flag for the cross-tissue "max" (original) track.
+    name_to_idx = {t.lower(): i for i, t in enumerate(TISSUES)}
+    args.tissue_indices = []
+    args.want_max = False
+    for token in args.tissues.split(','):
+        key = token.strip().lower()
+        if key == "":
+            continue
+        if key == "all":
+            args.tissue_indices = list(range(len(TISSUES)))
+        elif key == "max":
+            args.want_max = True
+        elif key in name_to_idx:
+            if name_to_idx[key] not in args.tissue_indices:
+                args.tissue_indices.append(name_to_idx[key])
+        else:
+            print("ERROR, unknown tissue '%s' in --tissues. Choose from %s, 'all', or 'max'." % (token, TISSUES))
+            exit()
+    if not args.tissue_indices and not args.want_max:
+        print("ERROR, no valid tissues selected via --tissues.")
+        exit()
 
     variants = args.variant_file
     gtf = args.annotation_file
@@ -219,11 +272,10 @@ def main():
     else:
         print("Using CPU")
 
+    # Load the four tissue models (Heart=0, Liver=2, Brain=4, Testis=6), 3 replicates each.
     models = []
-    #for i in [0,2,4,6]:
-    #for i in [4, 4, 4, 4]: #Neuronal
-    for i in [2, 2, 2, 2]: #Liver
-        for j in range(1,4):
+    for i in [0, 2, 4, 6]:
+        for j in range(1, 4):
             model = Pangolin(L, W, AR)
             if torch.cuda.is_available():
                 model.cuda()
@@ -245,7 +297,7 @@ def main():
         variants = vcf.Reader(filename=variants)
         variants.infos["Pangolin"] = vcf.parser._Info(
             "Pangolin",'.',"String","Pangolin splice scores. "
-            "Format: gene|pos:score_change|pos:score_change|warnings,...",'.','.')
+            "Format: tissue|gene|pos:score_change|pos:score_change|warnings,...",'.','.')
         fout = vcf.Writer(open(args.output_file+".vcf", 'w'), variants)
 
         for i, variant in enumerate(variants):

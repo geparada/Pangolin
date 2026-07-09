@@ -1,6 +1,8 @@
 # Pangolin
 
 > **Note:** This is a personal fork of [tkzeng/Pangolin](https://github.com/tkzeng/Pangolin), the original work by Zeng and Li. I do **not** claim authorship of the original method or codebase. This fork contains modifications I made to adapt Pangolin to my own project (e.g. running the Liver models and custom-sequence experiments). All original commit history, authorship, and the original license are preserved. See the commit history for exactly what I changed.
+>
+> **Per-tissue predictions (this branch):** By default the original tool collapses the four tissue models (Heart, Liver, Brain, Testis) into a single score by taking the largest change across tissues, which loses the per-tissue signal. This branch adds a `--tissues` / `-t` option so each tissue is reported **separately in one run** (each output entry is prefixed with the tissue name). Use `-t all` (default here) for all four tissues, `-t Liver` for a single tissue, or `-t max` to reproduce the original collapsed-across-tissues behaviour. This replaces the earlier workaround of editing the source to run one tissue at a time.
 
 Pangolin is a deep-learning based method for predicting splice site strengths (for details, see [Zeng and Li, Genome Biology 2022](https://doi.org/10.1186/s13059-022-02664-4)). It is available as a command-line tool that can be run on a VCF or CSV file containing variants of interest; Pangolin will predict changes in splice site strength due to each variant, and return a file of the same format. Pangolin's models can also be used with custom sequences.
 
